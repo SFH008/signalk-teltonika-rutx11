@@ -1,6 +1,9 @@
 # Changelog
 
 ## [Unreleased]
+### Added
+- Add an opt-in RUTX12 mode that reads both modems over SNMPv3 and router telemetry over Modbus.
+- Publish per-modem LTE metrics and let users select which modem appears on the existing LTE paths.
 
 ## [0.7.3] - 2026-09-05
 ### Fixed
