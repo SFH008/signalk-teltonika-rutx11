@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
+const snmp = require('net-snmp');
 const createPlugin = require('./index');
 
 // Modbus TCP function codes used by the plugin
@@ -404,4 +405,90 @@ test('plugin clears stale mobile values when the link drops', async (t) => {
   // Non-mobile values keep updating normally
   assert.equal(state.values.get('networking.wan.ip'), '100.75.91.205');
   assert.equal(state.values.get('networking.modem.uptime'), 86400);
+});
+
+test('RUTX12 publishes both modems and clears only a modem whose query fails', async (t) => {
+  const mock = await startModbusMock(buildRegisters({ withService: false, mobileSignal: false }));
+  t.after(() => {
+    mock.sockets.forEach((socket) => socket.destroy());
+    mock.server.close();
+  });
+  let secondaryUnavailable = false;
+  let closedSessions = 0;
+  const modemEntry = '1.3.6.1.4.1.48690.2.2.1';
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(4294967333n);
+  const { ObjectType } = snmp;
+  t.mock.method(snmp, 'createV3Session', (ip, user, options) => {
+    assert.equal(ip, '127.0.0.1');
+    assert.equal(user.level, snmp.SecurityLevel.authPriv);
+    assert.equal(user.authProtocol, snmp.AuthProtocols.sha256);
+    assert.equal(user.privProtocol, snmp.PrivProtocols.aes);
+    assert.equal(options.port, 161);
+    return {
+      on() {},
+      close() { closedSessions += 1; },
+      get(oids, callback) {
+        const index = Number(oids[0].split('.').at(-1));
+        assert.deepEqual(oids, [12, 13, 15, 16, 25, 26]
+          .map((column) => `${modemEntry}.${column}.${index}`));
+        if (index === 2 && secondaryUnavailable) {
+          callback(new Error('Timed out'));
+          return;
+        }
+        const connected = index === 1;
+        const fields = [
+          [connected ? ObjectType.Integer : ObjectType.NoSuchInstance, -74],
+          [ObjectType.OctetString, Buffer.from(connected ? 'Operator A' : 'Operator B')],
+          [ObjectType.OctetString, Buffer.from(connected ? 'Connected' : 'Disconnected')],
+          [ObjectType.OctetString, Buffer.from('LTE')],
+          [ObjectType.Gauge, connected ? 100 : 200],
+          [ObjectType.Counter64, counter],
+        ];
+        callback(null, oids.map((oid, i) => ({
+          oid, type: fields[i][0], value: fields[i][1],
+        })).reverse());
+      },
+    };
+  });
+
+  const { app, state } = createMockApp();
+  const plugin = createPlugin(app);
+  plugin.start({
+    ...baseOptions(mock.port),
+    interval: 1,
+    RUTX12: true,
+    snmp: {
+      snmpUser: 'signalk',
+      snmpAuthKey: 'test-auth',
+      snmpPrivKey: 'test-priv',
+      snmpLegacyModem: 'secondary',
+    },
+  });
+  t.after(() => plugin.stop());
+  const primary = 'networking.lte.modems.primary';
+  const secondary = 'networking.lte.modems.secondary';
+  await state.waitFor([`${primary}.usage.rx`, `${secondary}.connectionState`, 'navigation.position']);
+  assert.deepEqual(state.errors, []);
+  assert.equal(state.values.get(`${primary}.rssi`), -74);
+  assert.equal(state.values.get(`${primary}.usage.rx`), 4294967333);
+  assert.equal(state.values.get(`${primary}.usage.tx`), 100);
+  assert.equal(state.values.get(`${secondary}.rssi`), null);
+  assert.equal(state.values.get(`${secondary}.connectionState`), 'Disconnected');
+  assert.equal(state.values.get('networking.lte.registerNetworkDisplay'), 'Operator B');
+  assert.equal(state.values.get('networking.lte.usage.tx'), 200);
+  assert.equal(state.values.get('networking.wan.ip'), '100.75.91.205');
+  assert.equal(state.meta.get(`${secondary}.usage.tx`).units, 'B');
+  assert.equal(closedSessions, 1);
+  assert.match(state.statuses.at(-1), /Primary: Connected, secondary: Disconnected/);
+
+  secondaryUnavailable = true;
+  await state.waitForCondition(() => /secondary: telemetry unavailable/.test(state.statuses.at(-1)));
+  assert.deepEqual(state.errors, []);
+  assert.equal(state.values.get(`${secondary}.usage.tx`), null);
+  assert.equal(state.values.get(`${secondary}.connectionState`), null);
+  assert.equal(state.values.get('networking.lte.usage.tx'), null);
+  assert.equal(state.values.get(`${primary}.usage.tx`), 100);
+  assert.equal(state.values.get('networking.modem.uptime'), 86400);
+  assert.equal(closedSessions, 2);
 });

@@ -1,4 +1,5 @@
 const modbus = require('modbus-stream');
+const rutx12 = require('./rutx12');
 
 function getData(address, quantity, options) {
   return new Promise((resolve, reject) => {
@@ -9,23 +10,27 @@ function getData(address, quantity, options) {
         reject(err);
         return;
       }
-      connection.once('error', (connErr) => {
-        reject(connErr);
-      });
-      connection.readHoldingRegisters({
-        address,
-        quantity,
-      }, (readErr, res) => {
-        // The RUTX11 only supports a limited number of concurrent
-        // Modbus TCP sessions, so always close the connection after
-        // a read to avoid exhausting them
+      let finished = false;
+      let readTimeout;
+      function finish(readErr, res) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(readTimeout);
         connection.close();
         if (readErr) {
           reject(new Error(`readHoldingRegisters ${address}/${quantity}: ${readErr.message}`));
           return;
         }
         resolve(res.response.data);
-      });
+      }
+
+      readTimeout = setTimeout(() => finish(new Error('Timed out waiting for a response')), 10000);
+      connection.once('error', finish);
+      connection.once('close', () => finish(new Error('Connection closed before the response')));
+      connection.readHoldingRegisters({
+        address,
+        quantity,
+      }, finish);
     });
   });
 }
@@ -38,18 +43,18 @@ module.exports = function createPlugin(app) {
   const plugin = {};
   plugin.id = 'signalk-teltonika-rutx11';
   plugin.name = 'Teltonika Modem Modbus';
-  plugin.description = 'Plugin that retrieves status from a Teltonika RUT modem via Modbus';
+  plugin.description = 'Teltonika RUT router status via Modbus with RUTX12 dual-modem monitoring';
 
   let timeout = null;
-  let stopped = false;
+  let generation = 0;
   plugin.start = function start(options) {
-    stopped = false;
+    plugin.stop();
     app.setPluginStatus('Initializing');
-    plugin.setMeta();
+    plugin.setMeta(options);
     plugin.fetchStatus(options);
   };
-  plugin.setMeta = function setMeta() {
-    app.handleMessage(plugin.id, {
+  plugin.setMeta = function setMeta(options = {}) {
+    const delta = {
       context: `vessels.${app.selfId}`,
       updates: [
         {
@@ -148,10 +153,18 @@ module.exports = function createPlugin(app) {
           ],
         },
       ],
-    });
+    };
+    if (options.RUTX12) {
+      const { meta } = delta.updates[0];
+      meta.push(...rutx12.modemMeta(meta));
+    }
+    app.handleMessage(plugin.id, delta);
   };
   plugin.fetchStatus = async function fetchStatus(options) {
+    const currentGeneration = generation;
+    const isCurrent = () => generation === currentGeneration;
     function sendValues(values) {
+      if (!isCurrent()) return;
       app.handleMessage(plugin.id, {
         context: `vessels.${app.selfId}`,
         updates: [
@@ -176,18 +189,7 @@ module.exports = function createPlugin(app) {
       }
     }
 
-    try {
-      // System uptime (registers 1-2), always available. A failure
-      // here means the router is unreachable over Modbus, so the
-      // poll aborts and is reported as an error
-      const uptimeData = await getData(1, 2, options);
-      if (uptimeData) {
-        const modemUptime = Buffer.concat(uptimeData).readUInt32BE(0);
-        sendValues([
-          { path: 'networking.modem.uptime', value: modemUptime },
-        ]);
-      }
-
+    async function fetchLegacyModem(wanIp) {
       // Mobile signal strength (registers 3-4). Only served while the
       // mobile connection is active: with no mobile link the router
       // returns a Modbus exception instead of data
@@ -212,15 +214,6 @@ module.exports = function createPlugin(app) {
         ]);
       }
 
-      // System temperature (registers 5-6), always available
-      const tempData = await safeGetData(5, 2);
-      if (tempData) {
-        const modemTemperature = Buffer.concat(tempData).readInt32BE(0) / 10 + 273.15;
-        sendValues([
-          { path: 'networking.modem.temperature', value: modemTemperature },
-        ]);
-      }
-
       // GSM operator name (register 23). Unavailable while the modem
       // has no mobile connection, in which case the router returns
       // an exception instead of data
@@ -233,17 +226,6 @@ module.exports = function createPlugin(app) {
         { path: 'networking.lte.registerNetworkDisplay', value: operator || null },
       ]);
 
-      // WAN IP address (register 139, four 8 bit octets). Served as
-      // 0.0.0.0 (or an exception) while there is no WAN connection
-      const wanData = await safeGetData(139, 2);
-      let wanIp = '';
-      if (wanData) {
-        wanIp = Array.from(Buffer.concat(wanData)).join('.');
-      }
-      sendValues([
-        { path: 'networking.wan.ip', value: wanIp !== '0.0.0.0' ? wanIp : null },
-      ]);
-
       // Network type (register 119)
       const netData = await safeGetData(119, 16);
       let networkType = '';
@@ -254,6 +236,7 @@ module.exports = function createPlugin(app) {
         { path: 'networking.lte.connectionText', value: networkType || null },
       ]);
 
+      if (!isCurrent()) return;
       if (signalStrength === null) {
         // The mobile-only registers failed: the router answers over
         // Modbus, but there is no mobile connection
@@ -300,8 +283,47 @@ module.exports = function createPlugin(app) {
           { path: 'networking.lte.usage.tx', value: null },
         ]);
       }
+    }
 
-      if (!options.RUT240 && options.enable_gps) {
+    const modemPoll = options.RUTX12 ? rutx12.readModems(options.ip, options.snmp) : null;
+    let routerError;
+    let wanIp = '';
+
+    try {
+      // System uptime (registers 1-2), always available. A failure
+      // here means the router is unreachable over Modbus, so the
+      // poll aborts and is reported as an error
+      const uptimeData = await getData(1, 2, options);
+      if (uptimeData) {
+        const modemUptime = Buffer.concat(uptimeData).readUInt32BE(0);
+        sendValues([
+          { path: 'networking.modem.uptime', value: modemUptime },
+        ]);
+      }
+
+      // System temperature (registers 5-6), always available
+      const tempData = await safeGetData(5, 2);
+      if (tempData) {
+        const modemTemperature = Buffer.concat(tempData).readInt32BE(0) / 10 + 273.15;
+        sendValues([
+          { path: 'networking.modem.temperature', value: modemTemperature },
+        ]);
+      }
+
+      // WAN IP address (register 139, four 8 bit octets). Served as
+      // 0.0.0.0 (or an exception) while there is no WAN connection
+      const wanData = await safeGetData(139, 2);
+      if (wanData) {
+        wanIp = Array.from(Buffer.concat(wanData)).join('.');
+      }
+      sendValues([
+        { path: 'networking.wan.ip', value: wanIp !== '0.0.0.0' ? wanIp : null },
+      ]);
+
+      if (!isCurrent()) return;
+      if (!modemPoll) await fetchLegacyModem(wanIp);
+
+      if ((options.RUTX12 || !options.RUT240) && options.enable_gps) {
         // GPS position (registers 143-146)
         const posData = await safeGetData(143, 4);
         if (posData) {
@@ -343,10 +365,28 @@ module.exports = function createPlugin(app) {
         }
       }
     } catch (err) {
-      app.setPluginError(err.message);
+      routerError = err;
+      if (isCurrent()) app.setPluginError(err.message);
     }
 
-    if (!stopped) {
+    if (modemPoll) {
+      const modems = await modemPoll;
+      sendValues(rutx12.modemDeltas(modems, options.snmp?.snmpLegacyModem ?? 'primary'));
+      if (isCurrent() && !routerError) {
+        const status = (modem) => (modem.error ? 'telemetry unavailable'
+          : (modem.fields.connectionState ?? 'state unknown'));
+        const wanStatus = wanIp && wanIp !== '0.0.0.0' ? `, WAN IP ${wanIp}` : '';
+        if (modems.primary.error && modems.secondary.error) {
+          app.setPluginError(`SNMP: ${modems.primary.error}`);
+        } else {
+          const primaryStatus = status(modems.primary);
+          const secondaryStatus = status(modems.secondary);
+          app.setPluginStatus(`Primary: ${primaryStatus}, secondary: ${secondaryStatus}${wanStatus}`);
+        }
+      }
+    }
+
+    if (isCurrent()) {
       timeout = setTimeout(() => {
         plugin.fetchStatus(options);
       }, options.interval * 1000);
@@ -354,7 +394,7 @@ module.exports = function createPlugin(app) {
   };
 
   plugin.stop = function stop() {
-    stopped = true;
+    generation += 1;
     if (timeout) {
       clearTimeout(timeout);
       timeout = null;
@@ -363,8 +403,44 @@ module.exports = function createPlugin(app) {
 
   plugin.schema = {
     type: 'object',
-    description: 'For Teltonika RUT240, 360, 950, 955, X9, X11, X14 modems',
+    description: 'For Teltonika RUT240, 360, 950, 955, X9, X11, X12, X14 modems',
     properties: {
+      RUTX12: {
+        type: 'boolean',
+        title: 'Enable RUTX12 dual-modem monitoring via SNMPv3',
+        default: false,
+      },
+      snmp: {
+        type: 'object',
+        title: 'RUTX12 SNMPv3 settings',
+        properties: {
+          snmpPort: {
+            type: 'integer', title: 'SNMP UDP port', default: 161, minimum: 1, maximum: 65535,
+          },
+          snmpUser: { type: 'string', title: 'Read-only SNMPv3 user' },
+          snmpAuthProtocol: {
+            type: 'string',
+            title: 'Authentication type',
+            enum: ['sha', 'sha256', 'sha512'],
+            enumNames: ['SHA1', 'SHA256', 'SHA512'],
+            default: 'sha256',
+          },
+          snmpAuthKey: { type: 'string', title: 'Authentication passphrase', format: 'password' },
+          snmpPrivKey: { type: 'string', title: 'AES128 privacy passphrase', format: 'password' },
+          snmpPrimaryIndex: {
+            type: 'integer',
+            title: 'SNMP index for the primary modem',
+            enum: [1, 2],
+            default: 1,
+          },
+          snmpLegacyModem: {
+            type: 'string',
+            title: 'Modem shown on existing Signal K LTE paths',
+            enum: ['primary', 'secondary'],
+            default: 'primary',
+          },
+        },
+      },
       RUT240: {
         type: 'boolean',
         title: 'Select only in case using RUT240 with older firmware than 7.x',
